@@ -21,6 +21,22 @@ pub fn encode_varint(mut value: u64, buf: &mut impl BufMut) {
     }
 }
 
+/// Encodes an integer value into LEB128 variable length format at the start of `out`, and returns
+/// the number of bytes written.
+#[inline]
+pub(crate) fn encode_varint_to_array(mut value: u64, out: &mut [u8; 10]) -> usize {
+    for (index, byte) in out.iter_mut().enumerate() {
+        if value < 0x80 {
+            *byte = value as u8;
+            return index + 1;
+        }
+        *byte = ((value & 0x7F) | 0x80) as u8;
+        value >>= 7;
+    }
+    // Not reached: the tenth byte holds the last bit of a `u64`.
+    out.len()
+}
+
 /// Returns the encoded length of the value in LEB128 variable length format.
 /// The returned value will be between 1 and 10, inclusive.
 #[inline]
@@ -69,6 +85,18 @@ pub fn decode_varint(buf: &mut impl Buf) -> Result<u64, DecodeError> {
 /// [2]: https://github.com/protocolbuffers/protobuf-go/blob/v1.27.1/encoding/protowire/wire.go#L358
 #[inline]
 fn decode_varint_slice(bytes: &[u8]) -> Result<(u64, usize), DecodeError> {
+    decode_varint_slice_inlined(bytes)
+}
+
+/// [`decode_varint_slice`], inlined into its caller whatever the inlining heuristics say. For a
+/// loop that decodes one varint after another from a slice, where a call per varint costs more
+/// than the decoding.
+///
+/// ## Safety
+///
+/// As for [`decode_varint_slice`].
+#[inline(always)]
+pub(crate) fn decode_varint_slice_inlined(bytes: &[u8]) -> Result<(u64, usize), DecodeError> {
     // Fully unrolled varint decoding loop. Splitting into 32-bit pieces gives better performance.
 
     // Use assertions to ensure memory safety, but it should always be optimized after inline.
@@ -191,6 +219,10 @@ mod test {
             assert_eq!(buf, encoded);
 
             assert_eq!(encoded_len_varint(value), encoded.len());
+
+            let mut array = [0; 10];
+            let len = encode_varint_to_array(value, &mut array);
+            assert_eq!(&array[..len], encoded);
 
             // See: https://github.com/tokio-rs/prost/pull/1008 for copying reasoning.
             let mut encoded_copy = encoded;

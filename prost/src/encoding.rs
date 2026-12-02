@@ -198,6 +198,79 @@ pub fn skip_field(
     Ok(())
 }
 
+/// Encodes the values of a packed field of varints, one after another.
+///
+/// The varints are written to a block on the stack, and each block is appended to the buffer
+/// once. Appending every byte of every varint on its own, as `encode_varint` does, costs a
+/// capacity check and a length update per byte with a buffer such as `BytesMut`.
+fn encode_packed_varints(values: impl Iterator<Item = u64>, buf: &mut impl BufMut) {
+    const BLOCK_LEN: usize = 256;
+    const MAX_VARINT_LEN: usize = 10;
+
+    let mut block = [0; BLOCK_LEN];
+    let mut len = 0;
+    for value in values {
+        if len > BLOCK_LEN - MAX_VARINT_LEN {
+            buf.put_slice(&block[..len]);
+            len = 0;
+        }
+        let out = block[len..]
+            .first_chunk_mut()
+            .expect("the block has room for one more varint");
+        len += varint::encode_varint_to_array(value, out);
+    }
+    buf.put_slice(&block[..len]);
+}
+
+/// Decodes a packed field of varints, appending its values to `values`.
+fn merge_packed_varints<T>(
+    values: &mut Vec<T>,
+    buf: &mut impl Buf,
+    from_uint64: impl Fn(u64) -> T,
+) -> Result<(), DecodeError> {
+    let len = decode_varint(buf)?;
+    let remaining = buf.remaining();
+    if len > remaining as u64 {
+        return Err(DecodeErrorKind::BufferUnderflow.into());
+    }
+    let len = len as usize;
+
+    // The usual case: the whole field is in one chunk, and its last byte ends a varint. Every
+    // varint then ends inside the field, so the field is decoded as a slice, and the buffer is
+    // advanced once instead of once per value.
+    let chunk = buf.chunk();
+    if len > 0 && chunk.len() >= len && chunk[len - 1] < 0x80 {
+        let mut field = &chunk[..len];
+        let mut result = Ok(());
+        while !field.is_empty() {
+            // `field` is not empty and its last byte ends a varint, as the slice decoder needs.
+            match varint::decode_varint_slice_inlined(field) {
+                Ok((value, advance)) => {
+                    field = &field[advance..];
+                    values.push(from_uint64(value));
+                }
+                Err(error) => {
+                    result = Err(error);
+                    break;
+                }
+            }
+        }
+        // Past the values decoded: after an error the buffer is left at the varint that failed.
+        let decoded = len - field.len();
+        buf.advance(decoded);
+        return result;
+    }
+
+    let limit = remaining - len;
+    while buf.remaining() > limit {
+        values.push(from_uint64(decode_varint(buf)?));
+    }
+    if buf.remaining() != limit {
+        return Err(DecodeErrorKind::DelimitedLengthExceeded.into());
+    }
+    Ok(())
+}
+
 /// Helper macro which emits an `encode_repeated` function for the type.
 macro_rules! encode_repeated {
     ($ty:ty) => {
@@ -283,12 +356,27 @@ macro_rules! varint {
                 }).sum();
                 encode_varint(len as u64, buf);
 
-                for $to_uint64_value in values {
-                    encode_varint($to_uint64, buf);
-                }
+                encode_packed_varints(values.iter().map(|$to_uint64_value| $to_uint64), buf);
             }
 
-            merge_repeated_numeric!($ty, WireType::Varint, merge, merge_repeated);
+            pub fn merge_repeated(
+                wire_type: WireType,
+                values: &mut Vec<$ty>,
+                buf: &mut impl Buf,
+                ctx: DecodeContext,
+            ) -> Result<(), DecodeError> {
+                if wire_type == WireType::LengthDelimited {
+                    // Packed.
+                    merge_packed_varints(values, buf, |$from_uint64_value| $from_uint64)
+                } else {
+                    // Unpacked.
+                    check_wire_type(WireType::Varint, wire_type)?;
+                    let mut value = Default::default();
+                    merge(wire_type, &mut value, buf, ctx)?;
+                    values.push(value);
+                    Ok(())
+                }
+            }
 
             #[inline]
             pub fn encoded_len(tag: u32, $to_uint64_value: &$ty) -> usize {
@@ -1458,5 +1546,113 @@ mod test {
             assert_eq!(c.chunk().len(), half_len);
             assert_eq!(v, decode_varint(&mut c).unwrap());
         }
+    }
+
+    #[test]
+    /// A packed field of any number of varints has the bytes of the same varints written one
+    /// at a time.
+    fn packed_varint_encoding() {
+        // Values on both sides of every varint length, from one byte to ten.
+        let every_length = (0..10).flat_map(|width| [(1u64 << (7 * width)) - 1, 1 << (7 * width)]);
+        for count in 0..600 {
+            let values: Vec<u64> = every_length.clone().cycle().take(count).collect();
+            let mut field = BytesMut::new();
+            uint64::encode_packed(1, &values, &mut field);
+
+            let mut payload = Vec::new();
+            for &value in &values {
+                encode_varint(value, &mut payload);
+            }
+            let mut expected = Vec::new();
+            if !values.is_empty() {
+                encode_key(1, WireType::LengthDelimited, &mut expected);
+                encode_varint(payload.len() as u64, &mut expected);
+                expected.extend_from_slice(&payload);
+            }
+            assert_eq!(field, expected, "{count} values");
+        }
+    }
+
+    /// The loop that decoded packed fields of varints before they were decoded as a slice: one
+    /// value at a time, straight from the buffer.
+    fn merge_packed_one_at_a_time(
+        values: &mut Vec<u64>,
+        buf: &mut impl Buf,
+    ) -> Result<(), DecodeError> {
+        merge_loop(values, buf, DecodeContext::default(), |values, buf, _| {
+            values.push(decode_varint(buf)?);
+            Ok(())
+        })
+    }
+
+    proptest! {
+        #[test]
+        /// A packed field of varints, well formed or not, in one chunk or two, decodes as the
+        /// one-at-a-time loop decodes it: the same result, the same values (after an error, the
+        /// values decoded before it) and the same bytes left in the buffer.
+        fn packed_varint_decoding_matches_one_at_a_time(
+            values: Vec<u64>,
+            // Bytes of the field to overwrite, wherever they fall.
+            noise in proptest::collection::vec((any::<usize>(), any::<u8>()), 0..3),
+            // How far the field's length is from the length of its varints.
+            length_error in -2i64..=2,
+            trailing in proptest::collection::vec(any::<u8>(), 0..4),
+            split: usize,
+        ) {
+            let mut payload = Vec::new();
+            for &value in &values {
+                encode_varint(value, &mut payload);
+            }
+            for (index, byte) in noise {
+                if !payload.is_empty() {
+                    let index = index % payload.len();
+                    payload[index] = byte;
+                }
+            }
+            let mut bytes = Vec::new();
+            encode_varint((payload.len() as i64 + length_error).max(0) as u64, &mut bytes);
+            bytes.extend_from_slice(&payload);
+            bytes.extend_from_slice(&trailing);
+
+            // In one chunk, then in two.
+            for (front, back) in [bytes.split_at(0), bytes.split_at(split % (bytes.len() + 1))] {
+                let mut actual_buf = front.chain(back);
+                let mut actual = Vec::new();
+                let actual_result = uint64::merge_repeated(
+                    WireType::LengthDelimited,
+                    &mut actual,
+                    &mut actual_buf,
+                    DecodeContext::default(),
+                );
+                let mut expected_buf = front.chain(back);
+                let mut expected = Vec::new();
+                let expected_result = merge_packed_one_at_a_time(&mut expected, &mut expected_buf);
+
+                prop_assert_eq!(actual_result, expected_result);
+                prop_assert_eq!(actual, expected);
+                prop_assert_eq!(actual_buf.remaining(), expected_buf.remaining());
+            }
+        }
+    }
+
+    #[test]
+    /// A malformed varint after well-formed ones: the values before it are kept, and the buffer
+    /// is left at the malformed varint.
+    fn packed_varint_decoding_stops_at_malformed_varint() {
+        // Two values, then a ten-byte varint that does not fit in 64 bits.
+        let field = [
+            12, 0x01, 0x02, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02,
+        ];
+        let mut buf = &field[..];
+        let mut values = Vec::new();
+        let result = uint64::merge_repeated(
+            WireType::LengthDelimited,
+            &mut values,
+            &mut buf,
+            DecodeContext::default(),
+        );
+        assert_eq!(result, Err(DecodeErrorKind::InvalidVarint.into()));
+        assert_eq!(values, [1, 2]);
+        assert_eq!(buf.len(), 10);
     }
 }
