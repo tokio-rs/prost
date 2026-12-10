@@ -98,8 +98,8 @@ impl TryFrom<Duration> for time::Duration {
             ))
         } else {
             Err(DurationError::NegativeDuration(time::Duration::new(
-                (-duration.seconds) as u64,
-                (-duration.nanos) as u32,
+                duration.seconds.unsigned_abs(),
+                duration.nanos.unsigned_abs(),
             )))
         }
     }
@@ -108,13 +108,13 @@ impl TryFrom<Duration> for time::Duration {
 impl fmt::Display for Duration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let d = self.normalized();
-        if self.seconds < 0 || self.nanos < 0 {
+        if d.seconds < 0 || d.nanos < 0 {
             write!(f, "-")?;
         }
-        write!(f, "{}", d.seconds.abs())?;
+        write!(f, "{}", d.seconds.unsigned_abs())?;
 
         // Format subseconds to either nothing, millis, micros, or nanos.
-        let nanos = d.nanos.abs();
+        let nanos = d.nanos.unsigned_abs();
         if nanos == 0 {
             write!(f, "s")
         } else if nanos % 1_000_000 == 0 {
@@ -384,6 +384,64 @@ mod tests {
             }
             .to_string()
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_format_unnormalized_duration() {
+        // Normalizes to 0.999999999s, which is positive.
+        assert_eq!(
+            "0.999999999s",
+            Duration {
+                seconds: 1,
+                nanos: -1
+            }
+            .to_string()
+        );
+        // Normalizes to -0.999999999s.
+        assert_eq!(
+            "-0.999999999s",
+            Duration {
+                seconds: -1,
+                nanos: 1
+            }
+            .to_string()
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn test_format_duration_min_seconds() {
+        assert_eq!(
+            "-9223372036854775808s",
+            Duration {
+                seconds: i64::MIN,
+                nanos: 0
+            }
+            .to_string()
+        );
+        assert_eq!(
+            "-9223372036854775808.999999999s",
+            Duration {
+                seconds: i64::MIN,
+                nanos: -999_999_999
+            }
+            .to_string()
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn check_duration_try_from_min_seconds() {
+        let prost_duration = Duration {
+            seconds: i64::MIN,
+            nanos: 0,
+        };
+
+        assert!(matches!(
+           time::Duration::try_from(prost_duration),
+           Err(DurationError::NegativeDuration(d)) if d == time::Duration::new(1 << 63, 0),
+        ))
     }
 
     #[cfg(feature = "std")]
