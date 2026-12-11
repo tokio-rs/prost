@@ -56,6 +56,10 @@ impl Field {
             None => bail!("oneof field is missing a tags attribute"),
         };
 
+        if tags.is_empty() {
+            bail!("oneof field must have at least one tag");
+        }
+
         Ok(Some(Field { ty, tags }))
     }
 
@@ -86,5 +90,27 @@ impl Field {
 
     pub fn clear(&self, ident: TokenStream) -> TokenStream {
         quote!(#ident = ::core::option::Option::None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    #[test]
+    fn empty_tags_list_is_rejected() {
+        let attrs: Vec<Meta> = vec![parse_quote!(oneof = "MyOneof"), parse_quote!(tags())];
+        let err = match Field::new(&attrs) {
+            Err(err) => err,
+            Ok(field) => panic!(
+                "expected empty tags to be rejected, got field with tags {:?}",
+                field.map(|f| f.tags)
+            ),
+        };
+        assert!(
+            err.to_string().contains("at least one tag"),
+            "unexpected error: {err}"
+        );
     }
 }
