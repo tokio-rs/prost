@@ -679,3 +679,26 @@ mod test {
         );
     }
 }
+
+#[cfg(test)]
+mod repro_tests {
+    use super::*;
+
+    #[test]
+    fn empty_tags_oneof_is_rejected() {
+        let input: TokenStream = quote::quote! {
+            pub struct Msg {
+                #[prost(oneof = "MyOneof", tags())]
+                pub choice: Option<MyOneof>,
+            }
+        };
+        let err = try_message(input).unwrap_err();
+        // The error is wrapped with the field context; the cause carries the
+        // message, so check the whole chain.
+        let chain = format!("{err:?}");
+        assert!(
+            chain.contains("at least one tag"),
+            "unexpected error chain: {chain}"
+        );
+    }
+}
