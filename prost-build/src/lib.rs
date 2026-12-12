@@ -553,6 +553,30 @@ mod tests {
     }
 
     #[test]
+    fn test_generate_boxed_oneof() {
+        let _ = env_logger::try_init();
+        let tempdir = tempfile::tempdir().unwrap();
+
+        Config::new()
+            .out_dir(tempdir.path())
+            .boxed("Container.data.foo")
+            .compile_protos(
+                &["src/fixtures/boxed_oneof/boxed_oneof.proto"],
+                &["src/fixtures/boxed_oneof"],
+            )
+            .unwrap();
+
+        assert_eq_fixture_file!(
+            if cfg!(feature = "format") {
+                "src/fixtures/boxed_oneof/_expected_boxed_oneof_formatted.rs"
+            } else {
+                "src/fixtures/boxed_oneof/_expected_boxed_oneof.rs"
+            },
+            tempdir.path().join("boxed_oneof.rs")
+        );
+    }
+
+    #[test]
     fn deterministic_include_file() {
         let _ = env_logger::try_init();
 

@@ -203,23 +203,21 @@ impl<'a> Context<'a> {
             false
         } else if field.r#type() == Type::Message {
             // nested and boxed messages cannot derive Copy
-            if self
-                .message_graph
-                .is_nested(field.type_name(), fq_message_name)
-            {
-                return false;
-            }
-            if self
-                .config
-                .boxed
-                .get_first_field(fq_message_name, field.name())
-                .is_some()
-            {
+            if self.should_box_impl(
+                fq_message_name,
+                self.oneof_name(fq_message_name, field),
+                field,
+            ) {
                 false
             } else {
                 self.can_message_derive_copy(field.type_name())
             }
         } else {
+            if let Some(oneof_name) = self.oneof_name(fq_message_name, field) {
+                if self.should_box_oneof_field(fq_message_name, oneof_name, field) {
+                    return false;
+                }
+            }
             matches!(
                 field.r#type(),
                 Type::Float
@@ -238,6 +236,20 @@ impl<'a> Context<'a> {
                     | Type::Enum
             )
         }
+    }
+
+    /// Returns the name of the oneof containing this field, if it belongs to a real oneof.
+    fn oneof_name(&self, fq_message_name: &str, field: &FieldDescriptorProto) -> Option<&str> {
+        if field.proto3_optional.unwrap_or(false) {
+            return None;
+        }
+        let oneof_index = usize::try_from(field.oneof_index?).ok()?;
+        self.message_graph
+            .get_message(fq_message_name)?
+            .oneof_decl
+            .get(oneof_index)?
+            .name
+            .as_deref()
     }
 
     /// Returns `true` if this message can automatically derive Eq trait.

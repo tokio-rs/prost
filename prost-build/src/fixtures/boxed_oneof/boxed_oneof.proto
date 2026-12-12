@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package boxed_oneof;
+
+message Container {
+  oneof data {
+    Foo foo = 1;
+  }
+}
+
+message Foo {
+  bool foo = 1;
+}
