@@ -176,6 +176,8 @@ fn decode_varint_slow(buf: &mut impl Buf) -> Result<u64, DecodeError> {
 #[cfg(test)]
 mod test {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::vec::Vec;
 
     #[test]
     fn varint() {

@@ -245,6 +245,8 @@ impl core::error::Error for UnknownEnumValue {}
 #[cfg(test)]
 mod test {
     use super::*;
+    #[cfg(not(feature = "std"))]
+    use alloc::string::ToString;
 
     #[test]
     fn test_push() {
