@@ -9,7 +9,6 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::mem;
-use core::str;
 
 use ::bytes::{Buf, BufMut, Bytes};
 
@@ -567,41 +566,34 @@ pub mod string {
         wire_type: WireType,
         value: &mut String,
         buf: &mut impl Buf,
-        ctx: DecodeContext,
+        _ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
-        // ## Unsafety
-        //
-        // `string::merge` reuses `bytes::merge`, with an additional check of utf-8
-        // well-formedness. If the utf-8 is not well-formed, or if any other error occurs, then the
-        // string is cleared, so as to avoid leaking a string field with invalid data.
-        //
-        // This implementation uses the unsafe `String::as_mut_vec` method instead of the safe
-        // alternative of temporarily swapping an empty `String` into the field, because it results
-        // in up to 10% better performance on the protobuf message decoding benchmarks.
-        //
-        // It's required when using `String::as_mut_vec` that invalid utf-8 data not be leaked into
-        // the backing `String`. To enforce this, even in the event of a panic in `bytes::merge` or
-        // in the buf implementation, a drop guard is used.
-        unsafe {
-            struct DropGuard<'a>(&'a mut Vec<u8>);
-            impl Drop for DropGuard<'_> {
-                #[inline]
-                fn drop(&mut self) {
-                    self.0.clear();
-                }
-            }
+        value.clear();
+        let len = bytes::decode_len(wire_type, buf)?;
+        if len == 0 {
+            return Ok(());
+        }
 
-            let drop_guard = DropGuard(value.as_mut_vec());
-            bytes::merge_one_copy(wire_type, drop_guard.0, buf, ctx)?;
-            match str::from_utf8(drop_guard.0) {
-                Ok(_) => {
-                    // Success; do not clear the bytes.
-                    mem::forget(drop_guard);
-                    Ok(())
-                }
-                Err(_) => Err(DecodeErrorKind::InvalidString.into()),
+        // A character can span chunks, so validate only after the last byte.
+        let mut bytes = mem::take(value).into_bytes();
+        bytes.put(buf.take(len));
+        match String::from_utf8(bytes) {
+            Ok(text) => {
+                *value = text;
+                Ok(())
+            }
+            Err(err) => {
+                *value = cleared_string(err.into_bytes());
+                Err(DecodeErrorKind::InvalidString.into())
             }
         }
+    }
+
+    // Keep the allocation for the next read even if validation failed.
+    #[cold]
+    fn cleared_string(mut bytes: Vec<u8>) -> String {
+        bytes.clear();
+        String::from_utf8(bytes).expect("an empty buffer is valid UTF-8")
     }
 
     length_delimited!(String);
@@ -700,12 +692,7 @@ pub mod bytes {
         buf: &mut impl Buf,
         _ctx: DecodeContext,
     ) -> Result<(), DecodeError> {
-        check_wire_type(WireType::LengthDelimited, wire_type)?;
-        let len = decode_varint(buf)?;
-        if len > buf.remaining() as u64 {
-            return Err(DecodeErrorKind::BufferUnderflow.into());
-        }
-        let len = len as usize;
+        let len = decode_len(wire_type, buf)?;
 
         // Clear the existing value. This follows from the following rule in the encoding guide[1]:
         //
@@ -716,29 +703,22 @@ pub mod bytes {
         //
         // [1]: https://protobuf.dev/programming-guides/encoding/#last-one-wins
         //
-        // This is intended for A and B both being Bytes so it is zero-copy.
-        // Some combinations of A and B types may cause a double-copy,
-        // in which case merge_one_copy() should be used instead.
+        // When both buffers are Bytes, this avoids copying the payload.
         value.replace_with(buf.copy_to_bytes(len));
         Ok(())
     }
 
-    pub(super) fn merge_one_copy(
+    #[inline]
+    pub(super) fn decode_len(
         wire_type: WireType,
-        value: &mut impl BytesAdapter,
         buf: &mut impl Buf,
-        _ctx: DecodeContext,
-    ) -> Result<(), DecodeError> {
+    ) -> Result<usize, DecodeError> {
         check_wire_type(WireType::LengthDelimited, wire_type)?;
         let len = decode_varint(buf)?;
         if len > buf.remaining() as u64 {
             return Err(DecodeErrorKind::BufferUnderflow.into());
         }
-        let len = len as usize;
-
-        // If we must copy, make sure to copy only once.
-        value.replace_with(buf.take(len));
-        Ok(())
+        Ok(len as usize)
     }
 
     length_delimited!(impl BytesAdapter);
@@ -1311,18 +1291,57 @@ mod test {
     }
 
     #[test]
-    fn string_merge_invalid_utf8() {
-        let mut s = String::new();
-        let buf = b"\x02\x80\x80";
+    fn string_merge_across_chunks() {
+        let long = "abcd".repeat(32);
+        for text in ["", "aé水𝄞", long.as_str()] {
+            let mut encoded = Vec::new();
+            encode_varint(text.len() as u64, &mut encoded);
+            encoded.extend_from_slice(text.as_bytes());
+            encoded.push(42);
 
-        let r = string::merge(
-            WireType::LengthDelimited,
-            &mut s,
-            &mut &buf[..],
-            DecodeContext::default(),
-        );
-        r.expect_err("must be an error");
-        assert!(s.is_empty());
+            for split in 0..=encoded.len() {
+                let (head, tail) = encoded.split_at(split);
+                let mut buf = head.chain(tail);
+                let mut value = String::with_capacity(text.len().max(32));
+                value.push_str("previous");
+                let allocation = value.as_ptr();
+
+                string::merge(
+                    WireType::LengthDelimited,
+                    &mut value,
+                    &mut buf,
+                    DecodeContext::default(),
+                )
+                .unwrap();
+
+                assert_eq!(value, text);
+                assert_eq!(value.as_ptr(), allocation);
+                assert_eq!(buf.remaining(), 1);
+                assert_eq!(buf.get_u8(), 42);
+            }
+        }
+    }
+
+    #[test]
+    fn string_merge_error_keeps_allocation() {
+        let mut value = String::with_capacity(32);
+        let allocation = value.as_ptr();
+        let capacity = value.capacity();
+
+        for mut buf in [b"\x02\x80\x80".as_slice(), b"\x02a"] {
+            value.push_str("previous");
+            string::merge(
+                WireType::LengthDelimited,
+                &mut value,
+                &mut buf,
+                DecodeContext::default(),
+            )
+            .unwrap_err();
+
+            assert!(value.is_empty());
+            assert_eq!(value.as_ptr(), allocation);
+            assert_eq!(value.capacity(), capacity);
+        }
     }
 
     /// This big bowl o' macro soup generates an encoding property test for each combination of map
