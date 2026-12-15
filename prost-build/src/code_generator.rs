@@ -422,7 +422,21 @@ impl<'b> CodeGenerator<'_, 'b> {
         let boxed = self
             .context
             .should_box_message_field(fq_message_name, &field.descriptor);
-        let ty = self.resolve_type(&field.descriptor, fq_message_name);
+        let adapters = &self.context.config().string_adapters;
+        let adapter = if adapters.matchers.is_empty() {
+            None
+        } else {
+            adapters
+                .get_first_field(fq_message_name, field.descriptor.name())
+                .cloned()
+        };
+        let ty = match &adapter {
+            Some(adapter) => format!(
+                "<{adapter} as {}::StringAdapter>::Value",
+                self.context.prost_path()
+            ),
+            None => self.resolve_type(&field.descriptor, fq_message_name),
+        };
 
         debug!(
             "    field: {:?}, type: {:?}, boxed: {}",
@@ -442,6 +456,10 @@ impl<'b> CodeGenerator<'_, 'b> {
         self.buf.push_str("#[prost(");
         let type_tag = self.field_type_tag(&field.descriptor);
         self.buf.push_str(&type_tag);
+        if let Some(adapter) = adapter {
+            self.buf
+                .push_str(&format!(", string_adapter = {adapter:?}"));
+        }
 
         if type_ == Type::Bytes {
             let bytes_type = self

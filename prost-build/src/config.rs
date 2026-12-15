@@ -12,7 +12,9 @@ use log::debug;
 use log::trace;
 
 use prost::Message;
-use prost_types::{FileDescriptorProto, FileDescriptorSet};
+use prost_types::{
+    field_descriptor_proto::Type, DescriptorProto, FileDescriptorProto, FileDescriptorSet,
+};
 
 use crate::code_generator::CodeGenerator;
 use crate::context::Context;
@@ -32,6 +34,7 @@ pub struct Config {
     pub(crate) service_generator: Option<Box<dyn ServiceGenerator>>,
     pub(crate) map_type: PathMap<MapType>,
     pub(crate) bytes_type: PathMap<BytesType>,
+    pub(crate) string_adapters: PathMap<String>,
     pub(crate) type_attributes: PathMap<String>,
     pub(crate) message_attributes: PathMap<String>,
     pub(crate) enum_attributes: PathMap<String>,
@@ -181,6 +184,30 @@ impl Config {
             self.bytes_type
                 .insert(matcher.as_ref().to_string(), BytesType::Bytes);
         }
+        self
+    }
+
+    /// Use a Rust adapter for matching string fields in proto3.
+    ///
+    /// The `adapter` is the Rust path of a type implementing
+    /// [`prost::StringAdapter`]. The generated field uses the adapter's
+    /// `Value` type and retains the string wire format. Singular, optional,
+    /// and repeated strings are supported. Optional fields keep their
+    /// `Option` and repeated fields keep their `Vec`. Oneof fields are excluded.
+    ///
+    /// Paths are matched against Protobuf names as described in
+    /// [`btree_map`](Self::btree_map).
+    ///
+    /// ```rust
+    /// # let mut config = prost_build::Config::new();
+    /// config.string_adapter(".example.Record.label", "crate::LabelAdapter");
+    /// ```
+    pub fn string_adapter(
+        &mut self,
+        path: impl Into<String>,
+        adapter: impl Into<String>,
+    ) -> &mut Self {
+        self.string_adapters.insert(path.into(), adapter.into());
         self
     }
 
@@ -1104,6 +1131,74 @@ impl Config {
         outfile.write_all(format!("{}{}\n", ("    ").to_owned().repeat(depth), line).as_bytes())
     }
 
+    fn validate_string_adapters(
+        &self,
+        requests: &[(Module, FileDescriptorProto)],
+        extern_paths: &ExternPaths,
+    ) -> Result<()> {
+        if self.string_adapters.matchers.is_empty() {
+            return Ok(());
+        }
+        for (_, file) in requests {
+            let package = if file.package().is_empty() {
+                String::new()
+            } else {
+                format!(".{}", file.package())
+            };
+            for message in &file.message_type {
+                self.validate_message_adapters(
+                    &package,
+                    message,
+                    file.syntax() == "proto3",
+                    extern_paths,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_message_adapters(
+        &self,
+        parent: &str,
+        message: &DescriptorProto,
+        proto3: bool,
+        extern_paths: &ExternPaths,
+    ) -> Result<()> {
+        let name = format!("{parent}.{}", message.name());
+        if extern_paths.resolve_ident(&name).is_some() {
+            return Ok(());
+        }
+        for field in &message.field {
+            if self
+                .string_adapters
+                .get_first_field(&name, field.name())
+                .is_some()
+                && (!proto3
+                    || field.r#type() != Type::String
+                    || (field.oneof_index.is_some() && !field.proto3_optional()))
+            {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "string adapter requires a proto3 string field outside a oneof: {name}.{}",
+                        field.name()
+                    ),
+                ));
+            }
+        }
+        for nested in &message.nested_type {
+            if nested
+                .options
+                .as_ref()
+                .is_some_and(|options| options.map_entry())
+            {
+                continue;
+            }
+            self.validate_message_adapters(&name, nested, proto3, extern_paths)?;
+        }
+        Ok(())
+    }
+
     /// Processes a set of modules and file descriptors, returning a map of modules to generated
     /// code contents.
     ///
@@ -1125,6 +1220,7 @@ impl Config {
             self.prost_types,
         )
         .map_err(|error| Error::new(ErrorKind::InvalidInput, error))?;
+        self.validate_string_adapters(&requests, &extern_paths)?;
         let mut context = Context::new(self, message_graph, extern_paths);
 
         for (request_module, request_fd) in requests {
@@ -1197,6 +1293,7 @@ impl default::Default for Config {
             service_generator: None,
             map_type: PathMap::default(),
             bytes_type: PathMap::default(),
+            string_adapters: PathMap::default(),
             type_attributes: PathMap::default(),
             message_attributes: PathMap::default(),
             enum_attributes: PathMap::default(),
@@ -1231,6 +1328,7 @@ impl fmt::Debug for Config {
             .field("service_generator", &self.service_generator.is_some())
             .field("map_type", &self.map_type)
             .field("bytes_type", &self.bytes_type)
+            .field("string_adapters", &self.string_adapters)
             .field("type_attributes", &self.type_attributes)
             .field("field_attributes", &self.field_attributes)
             .field("prost_types", &self.prost_types)

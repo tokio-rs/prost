@@ -557,7 +557,12 @@ macro_rules! length_delimited {
 pub mod string {
     use super::*;
 
+    #[allow(clippy::ptr_arg)] // Keep the existing codec signature.
     pub fn encode(tag: u32, value: &String, buf: &mut impl BufMut) {
+        encode_str(tag, value, buf);
+    }
+
+    pub fn encode_str(tag: u32, value: &str, buf: &mut impl BufMut) {
         encode_key(tag, WireType::LengthDelimited, buf);
         encode_varint(value.len() as u64, buf);
         buf.put_slice(value.as_bytes());
@@ -602,6 +607,25 @@ pub mod string {
                 Err(_) => Err(DecodeErrorKind::InvalidString.into()),
             }
         }
+    }
+
+    pub fn decode_adapted<A: crate::StringAdapter>(
+        wire_type: WireType,
+        buf: &mut impl Buf,
+        ctx: DecodeContext,
+    ) -> Result<A::Value, DecodeError> {
+        let mut decoded = String::new();
+        merge(wire_type, &mut decoded, buf, ctx)?;
+        A::from_string(decoded).map_err(|error| {
+            DecodeErrorKind::Other {
+                description: alloc::format!("{error}").into(),
+            }
+            .into()
+        })
+    }
+
+    pub fn encoded_len_str(tag: u32, value: &str) -> usize {
+        key_len(tag) + encoded_len_varint(value.len() as u64) + value.len()
     }
 
     length_delimited!(String);
