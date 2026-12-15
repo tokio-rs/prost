@@ -109,6 +109,9 @@ pub mod oneof_attributes {
 #[cfg(test)]
 mod proto3_presence;
 
+#[cfg(test)]
+mod string_adapter;
+
 use core::fmt::Debug;
 
 #[cfg(not(feature = "std"))]

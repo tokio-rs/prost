@@ -139,6 +139,14 @@ fn main() {
         .unwrap();
 
     prost_build::Config::new()
+        .string_adapter(
+            ".string_adapter.Adapted",
+            "crate::string_adapter::LabelAdapter",
+        )
+        .compile_protos(&[src.join("string_adapter.proto")], includes)
+        .unwrap();
+
+    prost_build::Config::new()
         .disable_comments(["."])
         .compile_protos(&[src.join("disable_comments.proto")], includes)
         .unwrap();

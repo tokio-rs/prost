@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package string_adapter;
+
+message Legacy {
+  optional string label = 1;
+  string category = 2;
+  repeated string tags = 3;
+}
+
+message Adapted {
+  optional string label = 1;
+  string category = 2;
+  repeated string tags = 3;
+}

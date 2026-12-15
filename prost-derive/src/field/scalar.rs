@@ -13,6 +13,7 @@ pub struct Field {
     pub ty: Ty,
     pub kind: Kind,
     pub tag: u32,
+    pub(super) string_adapter: Option<Path>,
 }
 
 impl Field {
@@ -22,6 +23,7 @@ impl Field {
         let mut packed = None;
         let mut default = None;
         let mut tag = None;
+        let mut string_adapter = None;
 
         let mut unknown_attrs = Vec::new();
 
@@ -36,6 +38,23 @@ impl Field {
                 set_option(&mut label, l, "duplicate label attributes")?;
             } else if let Some(d) = DefaultValue::from_attr(attr)? {
                 set_option(&mut default, d, "duplicate default attributes")?;
+            } else if attr.path().is_ident("string_adapter") {
+                let Meta::NameValue(MetaNameValue {
+                    value:
+                        Expr::Lit(ExprLit {
+                            lit: Lit::Str(path),
+                            ..
+                        }),
+                    ..
+                }) = attr
+                else {
+                    bail!("string_adapter must be a string containing a Rust path");
+                };
+                set_option(
+                    &mut string_adapter,
+                    path.parse()?,
+                    "duplicate string_adapter attributes",
+                )?;
             } else {
                 unknown_attrs.push(attr);
             }
@@ -59,6 +78,11 @@ impl Field {
         };
 
         let has_default = default.is_some();
+        if string_adapter.is_some()
+            && (ty != Ty::String || label == Some(Label::Required) || has_default)
+        {
+            bail!("string_adapter requires a string field without a required label or explicit default");
+        }
         let default = default.map_or_else(
             || Ok(DefaultValue::new(&ty)),
             |lit| DefaultValue::from_lit(&ty, lit),
@@ -86,11 +110,19 @@ impl Field {
             (Some(Label::Repeated), _, false) => Kind::Repeated,
         };
 
-        Ok(Some(Field { ty, kind, tag }))
+        Ok(Some(Field {
+            ty,
+            kind,
+            tag,
+            string_adapter,
+        }))
     }
 
     pub fn new_oneof(attrs: &[Meta]) -> Result<Option<Field>, Error> {
         if let Some(mut field) = Field::new(attrs, None)? {
+            if field.string_adapter.is_some() {
+                bail!("string_adapter is not supported on oneof fields");
+            }
             match field.kind {
                 Kind::Plain(default) => {
                     field.kind = Kind::Required(default);
@@ -106,6 +138,30 @@ impl Field {
     }
 
     pub fn encode(&self, prost_path: &Path, ident: TokenStream) -> TokenStream {
+        if let Some(adapter) = &self.string_adapter {
+            let tag = self.tag;
+            let as_str = quote!(<#adapter as #prost_path::StringAdapter>::as_str);
+            let encode = quote!(#prost_path::encoding::string::encode_str);
+            return match self.kind {
+                Kind::Plain(_) => quote! {
+                    let value = #as_str(&#ident);
+                    if !value.is_empty() {
+                        #encode(#tag, value, buf);
+                    }
+                },
+                Kind::Optional(_) => quote! {
+                    if let ::core::option::Option::Some(ref value) = #ident {
+                        #encode(#tag, #as_str(value), buf);
+                    }
+                },
+                Kind::Repeated => quote! {
+                    for value in &#ident {
+                        #encode(#tag, #as_str(value), buf);
+                    }
+                },
+                Kind::Required(_) | Kind::Packed => unreachable!("invalid string adapter field"),
+            };
+        }
         let module = self.ty.module();
         let encode_fn = match self.kind {
             Kind::Plain(..) | Kind::Optional(..) | Kind::Required(..) => quote!(encode),
@@ -138,6 +194,17 @@ impl Field {
     /// Returns an expression which evaluates to the result of merging a decoded
     /// scalar value into the field.
     pub fn merge(&self, prost_path: &Path, ident: TokenStream) -> TokenStream {
+        if let Some(adapter) = &self.string_adapter {
+            let decode = quote!(#prost_path::encoding::string::decode_adapted::<#adapter>(wire_type, buf, ctx));
+            return match self.kind {
+                Kind::Plain(_) => quote!(#decode.map(|decoded| *#ident = decoded)),
+                Kind::Optional(_) => {
+                    quote!(#decode.map(|decoded| *#ident = ::core::option::Option::Some(decoded)))
+                }
+                Kind::Repeated => quote!(#decode.map(|decoded| #ident.push(decoded))),
+                Kind::Required(_) | Kind::Packed => unreachable!("invalid string adapter field"),
+            };
+        }
         let module = self.ty.module();
         let merge_fn = match self.kind {
             Kind::Plain(..) | Kind::Optional(..) | Kind::Required(..) => quote!(merge),
@@ -160,6 +227,24 @@ impl Field {
 
     /// Returns an expression which evaluates to the encoded length of the field.
     pub fn encoded_len(&self, prost_path: &Path, ident: TokenStream) -> TokenStream {
+        if let Some(adapter) = &self.string_adapter {
+            let tag = self.tag;
+            let as_str = quote!(<#adapter as #prost_path::StringAdapter>::as_str);
+            let len = quote!(#prost_path::encoding::string::encoded_len_str);
+            return match self.kind {
+                Kind::Plain(_) => quote! {{
+                    let value = #as_str(&#ident);
+                    if value.is_empty() { 0 } else { #len(#tag, value) }
+                }},
+                Kind::Optional(_) => {
+                    quote!(#ident.as_ref().map_or(0, |value| #len(#tag, #as_str(value))))
+                }
+                Kind::Repeated => {
+                    quote!(#ident.iter().map(|value| #len(#tag, #as_str(value))).sum::<usize>())
+                }
+                Kind::Required(_) | Kind::Packed => unreachable!("invalid string adapter field"),
+            };
+        }
         let module = self.ty.module();
         let encoded_len_fn = match self.kind {
             Kind::Plain(..) | Kind::Optional(..) | Kind::Required(..) => quote!(encoded_len),
@@ -190,6 +275,9 @@ impl Field {
     }
 
     pub fn clear(&self, ident: TokenStream) -> TokenStream {
+        if self.string_adapter.is_some() && matches!(self.kind, Kind::Plain(_)) {
+            return quote!(#ident = ::core::default::Default::default());
+        }
         match self.kind {
             Kind::Plain(ref default) | Kind::Required(ref default) => {
                 let default = default.typed();
@@ -205,6 +293,9 @@ impl Field {
 
     /// Returns an expression which evaluates to the default value of the field.
     pub fn default(&self, prost_path: &Path) -> TokenStream {
+        if self.string_adapter.is_some() && matches!(self.kind, Kind::Plain(_)) {
+            return quote!(::core::default::Default::default());
+        }
         match self.kind {
             Kind::Plain(ref value) | Kind::Required(ref value) => value.owned(prost_path),
             Kind::Optional(_) => quote!(::core::option::Option::None),
@@ -237,6 +328,9 @@ impl Field {
 
     /// Returns a fragment for formatting the field `ident` in `Debug`.
     pub fn debug(&self, prost_path: &Path, wrapper_name: TokenStream) -> TokenStream {
+        if self.string_adapter.is_some() {
+            return self.debug_inner(wrapper_name);
+        }
         let wrapper = self.debug_inner(quote!(Inner));
         let inner_ty = self.ty.rust_type(prost_path);
         match self.kind {
@@ -270,6 +364,10 @@ impl Field {
 
     /// Returns methods to embed in the message.
     pub fn methods(&self, ident: &TokenStream) -> Option<TokenStream> {
+        // The public adapted field already exposes the typed optional value.
+        if self.string_adapter.is_some() {
+            return None;
+        }
         let mut ident_str = ident.to_string();
         if ident_str.starts_with("r#") {
             ident_str = ident_str.split_off(2);
