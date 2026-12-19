@@ -407,6 +407,23 @@ mod tests {
             }
             .to_string()
         );
+        // Opposite signs that cancel out normalize to zero, not "-0s".
+        assert_eq!(
+            "0s",
+            Duration {
+                seconds: 1,
+                nanos: -1_000_000_000
+            }
+            .to_string()
+        );
+        assert_eq!(
+            "0s",
+            Duration {
+                seconds: -1,
+                nanos: 1_000_000_000
+            }
+            .to_string()
+        );
     }
 
     #[cfg(feature = "std")]
