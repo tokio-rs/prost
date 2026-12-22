@@ -6,7 +6,6 @@ extern crate alloc;
 extern crate proc_macro;
 
 use anyhow::{bail, Context, Error};
-use itertools::Itertools;
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::{
@@ -91,11 +90,7 @@ fn try_message(input: TokenStream) -> Result<TokenStream, Error> {
     fields.sort_by_key(|(_, field)| field.tags().into_iter().min().unwrap());
     let fields = fields;
 
-    if let Some(duplicate_tag) = fields
-        .iter()
-        .flat_map(|(_, field)| field.tags())
-        .duplicates()
-        .next()
+    if let Some(duplicate_tag) = first_duplicate(fields.iter().flat_map(|(_, field)| field.tags()))
     {
         bail!("message {ident} has multiple fields with tag {duplicate_tag}",)
     };
@@ -110,11 +105,10 @@ fn try_message(input: TokenStream) -> Result<TokenStream, Error> {
 
     let merge = fields.iter().map(|(field_ident, field)| {
         let merge = field.merge(&prost_path, quote!(value));
-        let tags = field.tags().into_iter().map(|tag| quote!(#tag));
-        let tags = Itertools::intersperse(tags, quote!(|));
+        let tags = field.tags();
 
         quote! {
-            #(#tags)* => {
+            #(#tags)|* => {
                 let mut value = &mut self.#field_ident;
                 #merge.map_err(|mut error| {
                     error.push(STRUCT_NAME, stringify!(#field_ident));
@@ -425,11 +419,8 @@ fn try_oneof(input: TokenStream) -> Result<TokenStream, Error> {
     // tags.
     assert!(fields.iter().all(|(_, field, _)| field.tags().len() == 1));
 
-    if let Some(duplicate_tag) = fields
-        .iter()
-        .flat_map(|(_, field, _)| field.tags())
-        .duplicates()
-        .next()
+    if let Some(duplicate_tag) =
+        first_duplicate(fields.iter().flat_map(|(_, field, _)| field.tags()))
     {
         bail!("invalid oneof {ident}: multiple variants have tag {duplicate_tag}");
     }
@@ -678,4 +669,9 @@ mod test {
             "unknown attribute(s): #[prost(tags = \"5,6\")]"
         );
     }
+}
+
+fn first_duplicate(tags: impl IntoIterator<Item = u32>) -> Option<u32> {
+    let mut seen = alloc::collections::BTreeSet::new();
+    tags.into_iter().find(|tag| !seen.insert(*tag))
 }
