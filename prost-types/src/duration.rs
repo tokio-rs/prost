@@ -98,8 +98,8 @@ impl TryFrom<Duration> for time::Duration {
             ))
         } else {
             Err(DurationError::NegativeDuration(time::Duration::new(
-                (-duration.seconds) as u64,
-                (-duration.nanos) as u32,
+                duration.seconds.unsigned_abs(),
+                duration.nanos.unsigned_abs(),
             )))
         }
     }
@@ -402,6 +402,24 @@ mod tests {
            time::Duration::try_from(neg_prost_duration),
            Err(DurationError::NegativeDuration(d)) if d == std_duration,
         ))
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn check_duration_try_from_min_seconds() {
+        // Normalization can yield `i64::MIN` seconds, whose magnitude does not fit in an `i64`.
+        let neg_prost_duration = Duration {
+            seconds: i64::MIN,
+            nanos: -1_000_000_000,
+        };
+
+        assert_eq!(
+            time::Duration::try_from(neg_prost_duration),
+            Err(DurationError::NegativeDuration(time::Duration::new(
+                i64::MIN.unsigned_abs(),
+                999_999_999
+            ))),
+        );
     }
 
     #[test]
