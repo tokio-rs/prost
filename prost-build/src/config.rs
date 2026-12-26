@@ -43,6 +43,7 @@ pub struct Config {
     pub(crate) extern_paths: Vec<(String, String)>,
     pub(crate) default_package_filename: String,
     pub(crate) enable_type_names: bool,
+    pub(crate) ignore_deprecated_attribute: bool,
     pub(crate) type_name_domains: PathMap<String>,
     pub(crate) protoc_args: Vec<OsString>,
     pub(crate) protoc_executable: PathBuf,
@@ -663,6 +664,23 @@ impl Config {
         self
     }
 
+    /// Configures the code generator to ignore the `deprecated` option of fields and enum values,
+    /// so that no `#[deprecated]` attribute is generated for them.
+    ///
+    /// Code that has to keep using deprecated fields, or that derives traits on generated enums,
+    /// then needs no `#[allow(deprecated)]`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # let mut config = prost_build::Config::new();
+    /// config.ignore_deprecated_attribute();
+    /// ```
+    pub fn ignore_deprecated_attribute(&mut self) -> &mut Self {
+        self.ignore_deprecated_attribute = true;
+        self
+    }
+
     /// Specify domain names to use with message type URLs.
     ///
     /// # Domains
@@ -1208,6 +1226,7 @@ impl default::Default for Config {
             extern_paths: Vec::new(),
             default_package_filename: "_".to_string(),
             enable_type_names: false,
+            ignore_deprecated_attribute: false,
             type_name_domains: PathMap::default(),
             protoc_args: Vec::new(),
             protoc_executable: protoc_from_env(),
@@ -1239,6 +1258,10 @@ impl fmt::Debug for Config {
             .field("extern_paths", &self.extern_paths)
             .field("default_package_filename", &self.default_package_filename)
             .field("enable_type_names", &self.enable_type_names)
+            .field(
+                "ignore_deprecated_attribute",
+                &self.ignore_deprecated_attribute,
+            )
             .field("type_name_domains", &self.type_name_domains)
             .field("protoc_args", &self.protoc_args)
             .field("disable_comments", &self.disable_comments)
