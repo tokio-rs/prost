@@ -774,8 +774,12 @@ impl<'b> CodeGenerator<'_, 'b> {
         self.buf.push_str(&enum_name);
         self.buf.push_str(" {\n");
 
-        let variant_mappings =
-            build_enum_value_mappings(&enum_name, self.config().strip_enum_prefix, enum_values);
+        let variant_mappings = build_enum_value_mappings(
+            &enum_name,
+            self.config().strip_enum_prefix,
+            self.config().ignore_deprecated_attribute,
+            enum_values,
+        );
 
         self.depth += 1;
         self.path.push(2);
@@ -1096,9 +1100,11 @@ impl<'b> CodeGenerator<'_, 'b> {
         }
     }
 
-    /// Returns `true` if the field options includes the `deprecated` option.
+    /// Returns `true` if the field options includes the `deprecated` option, and it is not
+    /// ignored.
     fn deprecated(&self, field: &FieldDescriptorProto) -> bool {
-        field.options.as_ref().is_some_and(FieldOptions::deprecated)
+        !self.config().ignore_deprecated_attribute
+            && field.options.as_ref().is_some_and(FieldOptions::deprecated)
     }
 
     /// Returns the fully-qualified name, starting with a dot
@@ -1146,6 +1152,7 @@ struct EnumVariantMapping<'a> {
 fn build_enum_value_mappings<'a>(
     generated_enum_name: &str,
     do_strip_enum_prefix: bool,
+    ignore_deprecated: bool,
     enum_values: &'a [EnumValueDescriptorProto],
 ) -> Vec<EnumVariantMapping<'a>> {
     let mut numbers = HashSet::new();
@@ -1176,7 +1183,7 @@ fn build_enum_value_mappings<'a>(
             proto_name: value.name(),
             proto_number: value.number(),
             generated_variant_name,
-            deprecated: enum_field_deprecated(value),
+            deprecated: !ignore_deprecated && enum_field_deprecated(value),
         })
     }
     mappings

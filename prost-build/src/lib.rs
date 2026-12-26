@@ -632,6 +632,36 @@ mod tests {
     }
 
     #[test]
+    fn test_generate_ignore_deprecated_attribute() {
+        let _ = env_logger::try_init();
+        let tempdir = tempfile::tempdir().unwrap();
+
+        Config::new()
+            .out_dir(tempdir.path())
+            .ignore_deprecated_attribute()
+            .compile_protos(
+                &["src/fixtures/deprecated/all_deprecated.proto"],
+                &["src/fixtures/deprecated"],
+            )
+            .unwrap();
+
+        let generated = std::fs::read_to_string(tempdir.path().join("all_deprecated.rs")).unwrap();
+        // Neither `#[deprecated]` nor the `#[allow(deprecated)]` that goes with it.
+        assert!(!generated.contains("deprecated"), "{generated}");
+        // The deprecated fields, oneof variant and enum value are all still there.
+        for item in [
+            "pub outdated: ",
+            "pub optional_outdated: ",
+            "pub enum_outdated: ",
+            "pub repeated_enum_outdated: ",
+            "OneofOutdated(",
+            "Outdated = 1,",
+        ] {
+            assert!(generated.contains(item), "{item} in {generated}");
+        }
+    }
+
+    #[test]
     fn test_generate_packed_encoding() {
         let _ = env_logger::try_init();
         let tempdir = tempfile::tempdir().unwrap();
