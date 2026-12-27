@@ -582,6 +582,11 @@ impl Attributes {
     }
 }
 
+fn first_duplicate(tags: impl IntoIterator<Item = u32>) -> Option<u32> {
+    let mut seen = alloc::collections::BTreeSet::new();
+    tags.into_iter().find(|tag| !seen.insert(*tag))
+}
+
 #[cfg(test)]
 mod test {
     use crate::{try_message, try_oneof};
@@ -669,9 +674,4 @@ mod test {
             "unknown attribute(s): #[prost(tags = \"5,6\")]"
         );
     }
-}
-
-fn first_duplicate(tags: impl IntoIterator<Item = u32>) -> Option<u32> {
-    let mut seen = alloc::collections::BTreeSet::new();
-    tags.into_iter().find(|tag| !seen.insert(*tag))
 }
