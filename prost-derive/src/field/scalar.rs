@@ -189,15 +189,30 @@ impl Field {
         }
     }
 
-    pub fn clear(&self, ident: TokenStream) -> TokenStream {
+    pub fn clear(&self, prost_path: &Path, ident: TokenStream) -> TokenStream {
         match self.kind {
-            Kind::Plain(ref default) | Kind::Required(ref default) => {
-                let default = default.typed();
-                match self.ty {
-                    Ty::String | Ty::Bytes(..) => quote!(#ident.clear()),
-                    _ => quote!(#ident = #default),
+            Kind::Plain(ref default) | Kind::Required(ref default) => match (&self.ty, default) {
+                (Ty::String, DefaultValue::String(value)) if !value.is_empty() => quote! {
+                    #ident.clear();
+                    #ident.push_str(#value)
+                },
+                (Ty::Bytes(BytesTy::Vec), DefaultValue::Bytes(value)) if !value.is_empty() => {
+                    let lit = LitByteStr::new(value, Span::call_site());
+                    quote! {
+                        #ident.clear();
+                        #ident.extend_from_slice(#lit)
+                    }
                 }
-            }
+                (Ty::Bytes(BytesTy::Bytes), DefaultValue::Bytes(value)) if !value.is_empty() => {
+                    let lit = LitByteStr::new(value, Span::call_site());
+                    quote!(#ident = #prost_path::bytes::Bytes::from_static(#lit))
+                }
+                (Ty::String | Ty::Bytes(..), _) => quote!(#ident.clear()),
+                _ => {
+                    let default = default.typed();
+                    quote!(#ident = #default)
+                }
+            },
             Kind::Optional(_) => quote!(#ident = ::core::option::Option::None),
             Kind::Repeated | Kind::Packed => quote!(#ident.clear()),
         }
