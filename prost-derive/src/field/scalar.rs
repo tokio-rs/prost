@@ -189,15 +189,24 @@ impl Field {
         }
     }
 
-    pub fn clear(&self, ident: TokenStream) -> TokenStream {
+    pub fn clear(&self, prost_path: &Path, ident: TokenStream) -> TokenStream {
         match self.kind {
-            Kind::Plain(ref default) | Kind::Required(ref default) => {
-                let default = default.typed();
-                match self.ty {
-                    Ty::String | Ty::Bytes(..) => quote!(#ident.clear()),
-                    _ => quote!(#ident = #default),
+            Kind::Plain(ref default) | Kind::Required(ref default) => match default {
+                // Clearing is enough when the default is empty, and it keeps
+                // the existing allocation for reuse.
+                DefaultValue::String(value) if value.is_empty() => quote!(#ident.clear()),
+                DefaultValue::Bytes(value) if value.is_empty() => quote!(#ident.clear()),
+                // A non-empty string or bytes default must be restored, not
+                // emptied: `Message::clear` resets fields to their default.
+                DefaultValue::String(_) | DefaultValue::Bytes(_) => {
+                    let default = default.owned(prost_path);
+                    quote!(#ident = #default)
                 }
-            }
+                _ => {
+                    let default = default.typed();
+                    quote!(#ident = #default)
+                }
+            },
             Kind::Optional(_) => quote!(#ident = ::core::option::Option::None),
             Kind::Repeated | Kind::Packed => quote!(#ident.clear()),
         }
