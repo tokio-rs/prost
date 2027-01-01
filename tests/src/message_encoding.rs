@@ -324,6 +324,23 @@ fn check_default_values() {
     assert_eq!(0, default.encoded_len());
 }
 
+#[test]
+fn clear_restores_default_values() {
+    let mut message = DefaultValues::default();
+    message.int32 = 7;
+    message.string = "other".into();
+    message.bytes_vec = vec![1, 2, 3];
+    message.bytes_buf = Bytes::from_static(b"xyz");
+    message.enumeration = BasicEnumeration::TWO as i32;
+
+    message.clear();
+
+    // `Message::clear` resets every field to its default, including
+    // string and bytes fields with a non-empty default value.
+    assert!(message == DefaultValues::default());
+    assert_eq!(0, message.encoded_len());
+}
+
 /// A protobuf enum.
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, PartialEq, Enumeration)]
